@@ -1,4 +1,4 @@
-import express, { Request, Response } from "express";
+import express, { NextFunction, Request, Response } from "express";
 import cors from "cors";
 import cookieParser from "cookie-parser";
 import crypto from "crypto";
@@ -543,7 +543,21 @@ app.post(
   "/api/admin/upload",
   sensitiveLimiter,
   requireAdmin,
-  upload.array("files", 6),
+  (req: Request, res: Response, next: NextFunction) => {
+    // Run multer manually so its errors (file too large, too many files, ...)
+    // return a clear message instead of the generic "Internal server error".
+    upload.array("files", 6)(req, res, (err: any) => {
+      if (!err) return next();
+      console.warn("Upload rejected:", err.code || err.message);
+      const messages: Record<string, string> = {
+        LIMIT_FILE_SIZE: "Image is too large. Each image must be under 5 MB.",
+        LIMIT_FILE_COUNT: "Too many files. Upload at most 6 images at a time.",
+        LIMIT_UNEXPECTED_FILE: "Unexpected file field. Upload at most 6 images at a time.",
+      };
+      const status = err.code === "LIMIT_FILE_SIZE" ? 413 : 400;
+      return res.status(status).json({ success: false, message: messages[err.code] || err.message || "Upload failed" });
+    });
+  },
   async (req: Request, res: Response) => {
     try {
       const files = (req.files as Express.Multer.File[]) || [];
