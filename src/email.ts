@@ -60,6 +60,10 @@ function layout(title: string, body: string): string {
   </div>`;
 }
 
+function escapeHtml(value: string): string {
+  return value.replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[ch] as string);
+}
+
 function formatINR(value: number): string {
   return `₹${value.toLocaleString("en-IN")}`;
 }
@@ -107,6 +111,14 @@ export async function sendOrderConfirmationEmail(order: Order): Promise<boolean>
         <td style="padding:2px 0; color:#64748b; font-size:13px;">Subtotal</td>
         <td style="padding:2px 0; text-align:right; color:#64748b; font-size:13px;">${formatINR(order.subtotal)}</td>
       </tr>
+      ${
+        order.discountAmount && order.discountAmount > 0
+          ? `<tr>
+        <td style="padding:2px 0; color:#16a34a; font-size:13px;">Discount${order.promoCode ? ` (${escapeHtml(order.promoCode)})` : ""}</td>
+        <td style="padding:2px 0; text-align:right; color:#16a34a; font-size:13px; font-weight:600;">−${formatINR(order.discountAmount)}</td>
+      </tr>`
+          : ""
+      }
       <tr>
         <td style="padding:2px 0; color:#64748b; font-size:13px;">Shipping</td>
         <td style="padding:2px 0; text-align:right; color:#16a34a; font-size:13px; font-weight:600;">${order.shippingFee === 0 ? "FREE" : formatINR(order.shippingFee)}</td>

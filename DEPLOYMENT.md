@@ -112,6 +112,37 @@ Wait for DNS to propagate (minutes to a couple of hours). Each platform shows a 
 
 ---
 
+## 7. Partners (influencer codes)
+
+The backend creates the partner tables automatically on startup (`partners`, `promo_codes`, `commissions`, `payouts`, plus new discount columns on `orders`). The change is additive and doesn't touch existing data. **Take a Neon backup or branch before the first deploy anyway.**
+
+Deploy order: backend (Railway) → admin → shop. The shop's code box and `/partner/<token>` page need the new backend endpoints.
+
+How it works:
+1. **Admin → Partners → Add partner.** Fill in name, email, phone and UPI. Email and phone are used to block the partner from using their own code.
+2. **Open the partner → Add code.** Set the code (for example `RAHUL10`), the customer discount %, the partner commission % and any optional limits (start/expiry date, total uses, uses per customer, minimum order, max discount).
+3. **Send the partner two links:**
+   - **Share link** `https://stickerhub.in/?ref=RAHUL10`. Followers who open it get the code applied automatically at checkout for 30 days.
+   - **Dashboard link** `https://stickerhub.in/partner/<token>`. It's private and needs no login. It shows the partner only their own orders and earnings, with no customer details. If it leaks, click **Regenerate link**.
+4. **Commission lifecycle:**
+   - Payment confirmed → commission **Pending**.
+   - Order marked **Delivered** → **Approved**.
+   - Order **Cancelled** → **Cancelled**.
+   - An already **Paid** commission is never changed. The admin gets a warning instead.
+5. **Payouts:** send the money by UPI or bank, then use **Record payout** with the UTR reference. Oldest approved commissions are marked **Paid** first. The amount must match whole commissions.
+
+Rules enforced on the server:
+- Discounts are calculated only on the backend, and Razorpay is charged the discounted amount (minimum ₹1).
+- Commission is calculated on the amount after discount, excluding shipping.
+- Unknown, inactive, expired and not-yet-started codes all return the same message: "Invalid or expired code".
+- The code preview endpoint is rate-limited (20 tries per 10 minutes per IP).
+- A code that has been used in orders can't be renamed or deleted, only turned off.
+- Each order snapshots its discount and commission %, so editing a code later doesn't change past orders.
+
+> Commission payouts may have TDS/tax implications. Check with your CA.
+
+---
+
 ## Notes
 
 - `support@stickerhub.in` must be a real mailbox (set up forwarding at your email provider) so customer replies don't bounce. Resend only sends, it does not receive.

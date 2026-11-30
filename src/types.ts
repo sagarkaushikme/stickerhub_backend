@@ -81,6 +81,10 @@ export type Order = {
   subtotal: number;
   shippingFee: number;
   totalAmount: number;
+  /** Partner code used on this order, if any. */
+  promoCode?: string;
+  /** Discount in rupees applied by the partner code (0 when none). */
+  discountAmount?: number;
   status: OrderStatus;
   razorpayOrderId?: string;
   razorpayPaymentId?: string;

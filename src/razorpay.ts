@@ -48,7 +48,15 @@ export function verifyRazorpaySignature(
     .update(`${orderId}|${paymentId}`)
     .digest("hex");
 
-  return generatedSignature === signature;
+  return safeEqual(generatedSignature, signature);
+}
+
+/** Constant-time string comparison (never throws on length mismatch). */
+function safeEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a);
+  const bufB = Buffer.from(b);
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
 }
 
 /**
@@ -65,5 +73,5 @@ export function verifyWebhookSignature(
     .update(rawBody)
     .digest("hex");
 
-  return expectedSignature === signature;
+  return safeEqual(expectedSignature, signature);
 }

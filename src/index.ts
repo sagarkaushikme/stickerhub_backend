@@ -36,6 +36,13 @@ import {
   AuthenticatedRequest,
 } from "./middleware.js";
 import { User, Order, OrderItem } from "./types.js";
+import { computeTotal } from "./promo.js";
+import {
+  evaluatePromo,
+  recordPromoUseInTx,
+  registerPartnerRoutes,
+  syncCommissionForOrder,
+} from "./partners.js";
 
 const app = express();
 
@@ -67,6 +74,24 @@ const authLimiter = rateLimit({
 const sensitiveLimiter = rateLimit({
   windowMs: 10 * 60 * 1000,
   max: 30,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { success: false, message: "Too many requests. Please try again shortly." },
+});
+
+// Partner code preview: 20 tries / 10 min per IP, so codes can't be brute-forced.
+const codeLimiter = rateLimit({
+  windowMs: 10 * 60 * 1000,
+  max: 20,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { success: false, message: "Too many code attempts. Please wait a few minutes." },
+});
+
+// Public partner dashboard: 60 views / 15 min per IP.
+const dashboardLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 60,
   standardHeaders: true,
   legacyHeaders: false,
   message: { success: false, message: "Too many requests. Please try again shortly." },
@@ -715,6 +740,8 @@ app.get("/api/admin/orders", requireAdmin, async (_req: Request, res: Response) 
       orderNumber: r.order_number,
       totalAmount: r.total_amount,
       shippingFee: r.shipping_fee,
+      promoCode: r.promo_code ?? null,
+      discountAmount: r.discount_amount ?? 0,
       customer: typeof r.customer === "string" ? JSON.parse(r.customer) : r.customer,
       shippingAddress: typeof r.shipping_address === "string" ? JSON.parse(r.shipping_address) : r.shipping_address,
       items: typeof r.items === "string" ? JSON.parse(r.items) : r.items,
@@ -747,10 +774,26 @@ app.patch("/api/admin/orders/:id/status", requireAdmin, async (req: Request, res
       return res.status(400).json({ success: false, message: "Invalid status value" });
     }
 
-    const result = await pool.query(
-      "UPDATE orders SET status = $1, updated_at = NOW() WHERE id = $2 RETURNING *;",
-      [status, req.params.id]
-    );
+    // Update the order and its partner commission together, so they never disagree.
+    let result: any;
+    let warning: string | undefined;
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN;");
+      result = await client.query(
+        "UPDATE orders SET status = $1, updated_at = NOW() WHERE id = $2 RETURNING *;",
+        [status, req.params.id]
+      );
+      if (result.rows.length > 0) {
+        warning = await syncCommissionForOrder(client, String(req.params.id), status);
+      }
+      await client.query("COMMIT;");
+    } catch (txErr) {
+      await client.query("ROLLBACK;").catch(() => undefined);
+      throw txErr;
+    } finally {
+      client.release();
+    }
 
     if (result.rows.length === 0) {
       return res.status(404).json({ success: false, message: "Order not found" });
@@ -776,7 +819,7 @@ app.patch("/api/admin/orders/:id/status", requireAdmin, async (req: Request, res
       } as any).catch((e) => console.warn("Shipped email failed:", e?.message));
     }
 
-    return res.json({ success: true, message: `Order status updated to ${status}` });
+    return res.json({ success: true, message: `Order status updated to ${status}`, warning });
   } catch (err: any) {
     return res.status(500).json({ success: false, message: err.message });
   }
@@ -892,6 +935,8 @@ const CheckoutSchema = z.object({
     state: z.string().min(2),
     pincode: z.string().length(6),
   }),
+  // Optional partner/influencer code. Validated and priced on the server only.
+  promoCode: z.string().max(64).optional().nullable(),
 });
 
 app.post("/api/checkout/create-order", sensitiveLimiter, optionalAuth, async (req: AuthenticatedRequest, res: Response) => {
@@ -905,7 +950,17 @@ app.post("/api/checkout/create-order", sensitiveLimiter, optionalAuth, async (re
       });
     }
 
-    const { items: cartItems, customer, shippingAddress } = parsed.data;
+    const { customer, shippingAddress } = parsed.data;
+
+    // Merge duplicate product lines so the stock check sees the true total quantity.
+    const merged = new Map<string, number>();
+    for (const i of parsed.data.items) {
+      merged.set(i.productId, (merged.get(i.productId) || 0) + i.quantity);
+    }
+    const cartItems = [...merged.entries()].map(([productId, quantity]) => ({ productId, quantity }));
+    if (cartItems.some((i) => i.quantity > 20)) {
+      return res.status(400).json({ success: false, message: "Maximum 20 of each sticker per order." });
+    }
 
     // Fetch products from Neon DB
     const productIds = cartItems.map((i) => i.productId);
@@ -948,18 +1003,40 @@ app.post("/api/checkout/create-order", sensitiveLimiter, optionalAuth, async (re
     }
 
     const shippingFee = 0; // Promotional free shipping
-    const totalAmount = subtotal + shippingFee;
+
+    // Partner code: re-validated here on every order (the checkout preview is only a hint).
+    let promo: { code: string; partnerId: string; discountPercent: number; commissionPercent: number } | null = null;
+    let discountAmount = 0;
+    if (parsed.data.promoCode && parsed.data.promoCode.trim()) {
+      const evaluation = await evaluatePromo(pool, parsed.data.promoCode, subtotal, {
+        email: customer.email,
+        phone: customer.phone,
+      });
+      if (!evaluation.ok) {
+        return res.status(evaluation.status).json({ success: false, message: evaluation.message, field: "promoCode" });
+      }
+      discountAmount = evaluation.discount;
+      promo = {
+        code: evaluation.code.code,
+        partnerId: evaluation.partnerId,
+        discountPercent: evaluation.code.discountPercent,
+        commissionPercent: evaluation.code.commissionPercent,
+      };
+    }
+
+    const totalAmount = computeTotal(subtotal, discountAmount, shippingFee);
 
     const orderId = `pg_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`;
     const orderNumber = `PG-${new Date().getFullYear()}-${Math.floor(100000 + Math.random() * 900000)}`;
 
-    // Create Razorpay Order
+    // Create Razorpay Order (for the discounted total)
     const razorpayOrder = await createRazorpayOrder(totalAmount, orderId);
 
     // Insert order into Neon DB
     await pool.query(
-      `INSERT INTO orders (id, order_number, user_id, customer, shipping_address, items, subtotal, shipping_fee, total_amount, status, razorpay_order_id)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'PENDING_PAYMENT', $10);`,
+      `INSERT INTO orders (id, order_number, user_id, customer, shipping_address, items, subtotal, shipping_fee, total_amount, status, razorpay_order_id,
+                           promo_code, partner_id, discount_amount, discount_percent, commission_percent)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'PENDING_PAYMENT', $10, $11, $12, $13, $14, $15);`,
       [
         orderId,
         orderNumber,
@@ -971,6 +1048,11 @@ app.post("/api/checkout/create-order", sensitiveLimiter, optionalAuth, async (re
         shippingFee,
         totalAmount,
         razorpayOrder.id,
+        promo?.code ?? null,
+        promo?.partnerId ?? null,
+        discountAmount,
+        promo?.discountPercent ?? null,
+        promo?.commissionPercent ?? null,
       ]
     );
 
@@ -984,6 +1066,10 @@ app.post("/api/checkout/create-order", sensitiveLimiter, optionalAuth, async (re
         currency: razorpayOrder.currency,
         keyId: razorpayOrder.keyId,
         customer,
+        subtotal,
+        discountAmount,
+        promoCode: promo?.code ?? null,
+        totalAmount,
         // Signed token so the (possibly guest) buyer can view this order's status page.
         orderToken: generateOrderToken(orderId),
       },
@@ -993,6 +1079,77 @@ app.post("/api/checkout/create-order", sensitiveLimiter, optionalAuth, async (re
     return res.status(500).json({ success: false, message: "Internal server error" });
   }
 });
+
+/**
+ * Confirm a payment exactly once. Moves the order PENDING_PAYMENT/PAYMENT_FAILED →
+ * PAYMENT_CONFIRMED and decrements stock in ONE transaction. Returns the updated
+ * order row, or null if the order was not in a payable state (already confirmed,
+ * shipped, cancelled, or unknown) — in which case nothing is changed.
+ */
+async function confirmOrderPayment(
+  column: "id" | "razorpay_order_id",
+  value: string,
+  paymentId: string
+): Promise<any | null> {
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN;");
+
+    const upd = await client.query(
+      `UPDATE orders
+          SET status = 'PAYMENT_CONFIRMED',
+              razorpay_payment_id = COALESCE(razorpay_payment_id, $1),
+              updated_at = NOW()
+        WHERE ${column} = $2 AND status IN ('PENDING_PAYMENT', 'PAYMENT_FAILED')
+        RETURNING *;`,
+      [paymentId, value]
+    );
+
+    if (upd.rows.length === 0) {
+      await client.query("ROLLBACK;");
+      return null;
+    }
+
+    const row = upd.rows[0];
+    const items = typeof row.items === "string" ? JSON.parse(row.items) : row.items;
+    for (const item of items) {
+      await client.query(`UPDATE products SET stock = GREATEST(0, stock - $1) WHERE id = $2;`, [
+        item.quantity,
+        item.productId,
+      ]);
+    }
+
+    // Partner code: count the use and create the PENDING commission, in the same
+    // transaction, so a paid order always has exactly one commission.
+    await recordPromoUseInTx(client, row);
+
+    await client.query("COMMIT;");
+    return row;
+  } catch (txErr) {
+    await client.query("ROLLBACK;").catch(() => undefined);
+    throw txErr;
+  } finally {
+    client.release();
+  }
+}
+
+/** Fire-and-forget order confirmation email for a DB order row. */
+function sendConfirmationEmailForRow(r: any) {
+  const parse = (v: any) => (typeof v === "string" ? JSON.parse(v) : v);
+  sendOrderConfirmationEmail({
+    id: r.id,
+    orderNumber: r.order_number,
+    customer: parse(r.customer),
+    shippingAddress: parse(r.shipping_address),
+    items: parse(r.items),
+    subtotal: r.subtotal,
+    shippingFee: r.shipping_fee,
+    totalAmount: r.total_amount,
+    discountAmount: r.discount_amount ?? 0,
+    promoCode: r.promo_code ?? undefined,
+    status: "PAYMENT_CONFIRMED",
+  } as any).catch((e) => console.warn("Confirmation email failed:", e?.message));
+}
 
 // Verify Payment
 const VerifyPaymentSchema = z.object({
@@ -1018,87 +1175,39 @@ app.post("/api/checkout/verify-payment", sensitiveLimiter, async (req: Request, 
 
     const order = orderRes.rows[0];
 
-    // Check if already paid (Idempotency)
-    if (order.status === "PAYMENT_CONFIRMED") {
-      return res.json({
-        success: true,
-        message: "Payment already confirmed",
-        order: {
-          orderId: order.id,
-          orderNumber: order.order_number,
-          status: "PAYMENT_CONFIRMED",
-        },
-      });
+    // The Razorpay order in the payload must be the one we created for THIS order.
+    // Without this check, a valid signature from a cheap order could be replayed
+    // against a different (more expensive) order.
+    if (!order.razorpay_order_id || order.razorpay_order_id !== razorpayOrderId) {
+      console.error(`🚨 Security Alert: Razorpay order mismatch for Order ${orderId}`);
+      return res.status(400).json({ success: false, message: "Payment does not belong to this order." });
     }
 
-    // 1. HMAC-SHA256 Signature Verification
+    // 1. HMAC-SHA256 Signature Verification (a bad signature never changes order state)
     const isValid = verifyRazorpaySignature(razorpayOrderId, razorpayPaymentId, razorpaySignature);
     if (!isValid) {
       console.error(`🚨 Security Alert: Signature mismatch for Order ${orderId}`);
-      // Only flag a still-pending order as failed; never touch a confirmed order.
-      await pool.query(
-        "UPDATE orders SET status = 'PAYMENT_FAILED', updated_at = NOW() WHERE id = $1 AND status = 'PENDING_PAYMENT';",
-        [orderId]
-      );
       return res.status(400).json({ success: false, message: "Invalid payment signature. Payment cannot be verified." });
     }
 
-    // 2. Atomic DB Transaction: Commit order status & decrement stock
-    const client = await pool.connect();
-    try {
-      await client.query("BEGIN;");
-
-      // Mark order confirmed
-      await client.query(
-        `UPDATE orders
-         SET status = 'PAYMENT_CONFIRMED', razorpay_payment_id = $1, updated_at = NOW()
-         WHERE id = $2;`,
-        [razorpayPaymentId, orderId]
-      );
-
-      // Decrement inventory safely
-      const items = typeof order.items === "string" ? JSON.parse(order.items) : order.items;
-      for (const item of items) {
-        await client.query(
-          `UPDATE products SET stock = GREATEST(0, stock - $1) WHERE id = $2;`,
-          [item.quantity, item.productId]
-        );
-      }
-
-      await client.query("COMMIT;");
-    } catch (txErr) {
-      await client.query("ROLLBACK;");
-      throw txErr;
-    } finally {
-      client.release();
+    // 2. Atomically confirm the order and decrement stock. This is a no-op when
+    // the webhook (or an earlier request) already confirmed it, so retries and the
+    // webhook/browser race never double-decrement stock or double-send the email.
+    const confirmed = await confirmOrderPayment("id", orderId, razorpayPaymentId);
+    if (confirmed) {
+      console.log(`✅ Payment successfully captured for Order #${order.order_number} (Razorpay ID: ${razorpayPaymentId})`);
+      sendConfirmationEmailForRow(confirmed);
     }
 
-    console.log(`✅ Payment successfully captured for Order #${order.order_number} (Razorpay ID: ${razorpayPaymentId})`);
-
-    // Send the order confirmation email (don't block the response on it).
-    const customer = typeof order.customer === "string" ? JSON.parse(order.customer) : order.customer;
-    const shippingAddress =
-      typeof order.shipping_address === "string" ? JSON.parse(order.shipping_address) : order.shipping_address;
-    const orderItems = typeof order.items === "string" ? JSON.parse(order.items) : order.items;
-    sendOrderConfirmationEmail({
-      id: order.id,
-      orderNumber: order.order_number,
-      customer,
-      shippingAddress,
-      items: orderItems,
-      subtotal: order.subtotal,
-      shippingFee: order.shipping_fee,
-      totalAmount: order.total_amount,
-      status: "PAYMENT_CONFIRMED",
-    } as any).catch((e) => console.warn("Confirmation email failed:", e?.message));
-
+    // Report the real, current status (it may already be PROCESSING/SHIPPED/...).
+    const finalRes = await pool.query("SELECT status FROM orders WHERE id = $1;", [orderId]);
     return res.json({
       success: true,
-      message: "Payment verified successfully",
+      message: confirmed ? "Payment verified successfully" : "Payment already confirmed",
       order: {
         orderId: order.id,
         orderNumber: order.order_number,
-        status: "PAYMENT_CONFIRMED",
+        status: finalRes.rows[0]?.status ?? "PAYMENT_CONFIRMED",
       },
     });
   } catch (err: any) {
@@ -1124,62 +1233,14 @@ app.post("/api/webhooks/razorpay", async (req: any, res: Response) => {
       const rzpOrderId = paymentEntity?.order_id;
       const rzpPaymentId = paymentEntity?.id;
 
-      const client = await pool.connect();
-      try {
-        await client.query("BEGIN;");
-
-        // Only confirm orders that are still pending — never downgrade a
-        // PROCESSING/SHIPPED/DELIVERED order back to PAYMENT_CONFIRMED.
-        const upd = await client.query(
-          `UPDATE orders
-             SET status = 'PAYMENT_CONFIRMED', razorpay_payment_id = COALESCE(razorpay_payment_id, $1), updated_at = NOW()
-           WHERE razorpay_order_id = $2 AND status = 'PENDING_PAYMENT'
-           RETURNING items;`,
-          [rzpPaymentId, rzpOrderId]
-        );
-
-        // If this webhook is the one that confirmed the order, decrement stock
-        // (the browser verify-payment path may never have run).
-        if (upd.rows.length > 0) {
-          const items =
-            typeof upd.rows[0].items === "string" ? JSON.parse(upd.rows[0].items) : upd.rows[0].items;
-          for (const item of items) {
-            await client.query(
-              `UPDATE products SET stock = GREATEST(0, stock - $1) WHERE id = $2;`,
-              [item.quantity, item.productId]
-            );
-          }
+      if (rzpOrderId && rzpPaymentId) {
+        // Same atomic, idempotent path as the browser verify-payment route, so
+        // whichever of the two arrives first confirms the order and the other is a no-op.
+        const confirmed = await confirmOrderPayment("razorpay_order_id", rzpOrderId, rzpPaymentId);
+        if (confirmed) {
+          console.log(`✅ Webhook confirmed Order #${confirmed.order_number} (Razorpay ID: ${rzpPaymentId})`);
+          sendConfirmationEmailForRow(confirmed);
         }
-
-        await client.query("COMMIT;");
-
-        // If the webhook confirmed the order (not the browser), send the receipt.
-        if (upd.rows.length > 0) {
-          const full = await pool.query("SELECT * FROM orders WHERE razorpay_order_id = $1;", [rzpOrderId]);
-          if (full.rows.length > 0) {
-            const r = full.rows[0];
-            const customer = typeof r.customer === "string" ? JSON.parse(r.customer) : r.customer;
-            const shippingAddress =
-              typeof r.shipping_address === "string" ? JSON.parse(r.shipping_address) : r.shipping_address;
-            const items = typeof r.items === "string" ? JSON.parse(r.items) : r.items;
-            sendOrderConfirmationEmail({
-              id: r.id,
-              orderNumber: r.order_number,
-              customer,
-              shippingAddress,
-              items,
-              subtotal: r.subtotal,
-              shippingFee: r.shipping_fee,
-              totalAmount: r.total_amount,
-              status: "PAYMENT_CONFIRMED",
-            } as any).catch((e) => console.warn("Webhook confirmation email failed:", e?.message));
-          }
-        }
-      } catch (txErr) {
-        await client.query("ROLLBACK;");
-        throw txErr;
-      } finally {
-        client.release();
       }
     } else if (event.event === "payment.failed") {
       const paymentEntity = event.payload?.payment?.entity;
@@ -1272,6 +1333,8 @@ app.get("/api/orders/:orderId", async (req: Request, res: Response) => {
         subtotal: r.subtotal,
         shippingFee: r.shipping_fee,
         totalAmount: r.total_amount,
+        promoCode: r.promo_code ?? null,
+        discountAmount: r.discount_amount ?? 0,
         status: r.status,
         razorpayOrderId: r.razorpay_order_id,
         razorpayPaymentId: r.razorpay_payment_id,
@@ -1282,6 +1345,14 @@ app.get("/api/orders/:orderId", async (req: Request, res: Response) => {
   } catch (err: any) {
     return res.status(500).json({ success: false, message: err.message });
   }
+});
+
+// Partner (influencer) programme: admin CRUD, code preview, payouts, public dashboard.
+registerPartnerRoutes(app, {
+  requireAdmin: requireAdmin as any,
+  codeLimiter,
+  dashboardLimiter,
+  shopUrl: config.shopUrl,
 });
 
 // Global error handler (last middleware). Keeps internal errors out of responses.

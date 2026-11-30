@@ -107,6 +107,81 @@ export async function initDb() {
     await client.query(`CREATE INDEX IF NOT EXISTS idx_orders_customer_email ON orders((customer->>'email'));`);
     await client.query(`CREATE INDEX IF NOT EXISTS idx_products_category ON products(LOWER(category));`);
 
+    // 6. Partner (influencer) programme. All additive: existing data is untouched.
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS partners (
+        id VARCHAR(64) PRIMARY KEY,
+        name VARCHAR(255) NOT NULL,
+        email VARCHAR(255),
+        phone VARCHAR(20),
+        upi_id VARCHAR(255),
+        notes TEXT,
+        dashboard_token VARCHAR(64) UNIQUE NOT NULL,
+        active BOOLEAN NOT NULL DEFAULT TRUE,
+        created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+        updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+      );
+    `);
+
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS promo_codes (
+        id VARCHAR(64) PRIMARY KEY,
+        partner_id VARCHAR(64) NOT NULL REFERENCES partners(id),
+        code VARCHAR(32) UNIQUE NOT NULL,
+        discount_percent INT NOT NULL CHECK (discount_percent BETWEEN 0 AND 90),
+        commission_percent INT NOT NULL CHECK (commission_percent BETWEEN 0 AND 90),
+        max_discount INT,
+        min_order INT,
+        starts_at TIMESTAMP WITH TIME ZONE,
+        expires_at TIMESTAMP WITH TIME ZONE,
+        max_uses INT,
+        max_uses_per_customer INT,
+        uses_count INT NOT NULL DEFAULT 0,
+        active BOOLEAN NOT NULL DEFAULT TRUE,
+        created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+        updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+      );
+    `);
+
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS payouts (
+        id VARCHAR(64) PRIMARY KEY,
+        partner_id VARCHAR(64) NOT NULL REFERENCES partners(id),
+        amount INT NOT NULL CHECK (amount > 0),
+        method VARCHAR(64) NOT NULL,
+        reference VARCHAR(255),
+        note TEXT,
+        paid_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+      );
+    `);
+
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS commissions (
+        id VARCHAR(64) PRIMARY KEY,
+        order_id VARCHAR(64) UNIQUE NOT NULL REFERENCES orders(id),
+        partner_id VARCHAR(64) NOT NULL REFERENCES partners(id),
+        code_id VARCHAR(64) REFERENCES promo_codes(id),
+        order_amount INT NOT NULL,
+        commission_amount INT NOT NULL,
+        status VARCHAR(16) NOT NULL DEFAULT 'PENDING',
+        payout_id VARCHAR(64) REFERENCES payouts(id),
+        created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+        updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+      );
+    `);
+
+    // Discount snapshot on each order, so editing a code later never changes old orders.
+    await client.query(`ALTER TABLE orders ADD COLUMN IF NOT EXISTS promo_code VARCHAR(32);`);
+    await client.query(`ALTER TABLE orders ADD COLUMN IF NOT EXISTS partner_id VARCHAR(64);`);
+    await client.query(`ALTER TABLE orders ADD COLUMN IF NOT EXISTS discount_amount INT NOT NULL DEFAULT 0;`);
+    await client.query(`ALTER TABLE orders ADD COLUMN IF NOT EXISTS discount_percent INT;`);
+    await client.query(`ALTER TABLE orders ADD COLUMN IF NOT EXISTS commission_percent INT;`);
+
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_orders_partner_id ON orders(partner_id);`);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_orders_promo_code ON orders(promo_code);`);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_promo_codes_partner ON promo_codes(partner_id);`);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_commissions_partner_status ON commissions(partner_id, status);`);
+
 
     console.log("⚡ Neon PostgreSQL connected and schemas verified successfully!");
   } catch (err) {
